@@ -15,7 +15,7 @@
  * (fmrbaga) and multi-product apps need headroom. Silent drop when full.
  * 4096: boilaDB serve + pgbaga в един TU (boila_scram_test) прескочи 2048
  * с P43 растежа (29 fn-а бяха отрязани). */
-#define FNS_MAX  4096
+#define FNS_MAX  8192
 
 /* ============================ типове ============================ */
 
