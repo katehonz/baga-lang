@@ -1,0 +1,320 @@
+// p384.baga — NIST P-384 (secp384r1) + ECDSA-SHA384 verify (X.509 anchor).
+//
+//   p384_on_curve(qx, qy) -> i64
+//   ecdsa_p384_verify_sha384(qx, qy, msg, sig_der) -> i64
+//
+// Affine Weierstrass arithmetic over bn.baga (15×26-bit limbs = 390 bits).
+// Verify follows SEC1 §4.1.4; signatures are DER SEQUENCE { r, s }.
+
+import "bn.baga"
+import "sha512.baga"
+import "der.baga"
+import "../bytes/bytes.baga"
+
+// ---------- curve parameters (big-endian hex → 15 limbs) ----------
+
+fn p384_p() -> Vec<i64> {
+    return bn_from_bytes_be(hex_decode(
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"), 15)
+}
+
+fn p384_n() -> Vec<i64> {
+    return bn_from_bytes_be(hex_decode(
+        "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"), 15)
+}
+
+// a = p - 3
+fn p384_a() -> Vec<i64> {
+    return bn_from_bytes_be(hex_decode(
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000fffffffc"), 15)
+}
+
+fn p384_b() -> Vec<i64> {
+    return bn_from_bytes_be(hex_decode(
+        "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"), 15)
+}
+
+fn p384_gx() -> Vec<i64> {
+    return bn_from_bytes_be(hex_decode(
+        "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"), 15)
+}
+
+fn p384_gy() -> Vec<i64> {
+    return bn_from_bytes_be(hex_decode(
+        "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"), 15)
+}
+
+// ---------- field helpers ----------
+
+fn p384_fe(b: bytes) -> Vec<i64> {
+    return bn_mod(bn_from_bytes_be(b, 15), p384_p())
+}
+
+fn p384_fadd(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
+    let s = bn_add(a, b)
+    if bn_cmp(s, p384_p()) >= 0 {
+        return bn_sub(s, p384_p())
+    }
+    return s
+}
+
+fn p384_fsub(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
+    let p = p384_p()
+    if bn_cmp(a, b) >= 0 {
+        return bn_sub(a, b)
+    }
+    return bn_sub(bn_add(a, p), b)
+}
+
+fn p384_fmul(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
+    return bn_mod(bn_mul(a, b), p384_p())
+}
+
+fn p384_fsqr(a: Vec<i64>) -> Vec<i64> {
+    return p384_fmul(a, a)
+}
+
+// a^(p-2) mod p  (p prime)
+fn p384_finv(a: Vec<i64>) -> Vec<i64> {
+    let p = p384_p()
+    let exp = bn_sub(p, bn_from_bytes_be(hex_decode("02"), 15))
+    return bn_modexp(a, exp, p)
+}
+
+// a^(n-2) mod n
+fn p384_ninv(a: Vec<i64>) -> Vec<i64> {
+    let n = p384_n()
+    let exp = bn_sub(n, bn_from_bytes_be(hex_decode("02"), 15))
+    return bn_modexp(a, exp, n)
+}
+
+fn p384_nmod(x: Vec<i64>) -> Vec<i64> {
+    return bn_mod(x, p384_n())
+}
+
+// ---------- points (Jacobian coordinates) ----------
+
+struct P384J {
+    x: Vec<i64>,
+    y: Vec<i64>,
+    z: Vec<i64>,
+    inf: i64
+}
+
+fn p384_jinf() -> P384J {
+    return P384J { x: bn_zero(15), y: bn_zero(15), z: bn_zero(15), inf: 1 }
+}
+
+fn p384_jpt(x: Vec<i64>, y: Vec<i64>, z: Vec<i64>) -> P384J {
+    return P384J { x: x, y: y, z: z, inf: 0 }
+}
+
+fn p384_aff(x: Vec<i64>, y: Vec<i64>) -> P384J {
+    return p384_jpt(x, y, bn_one(15))
+}
+
+fn p384_jbase() -> P384J {
+    return p384_aff(p384_gx(), p384_gy())
+}
+
+fn p384_on_curve_fe(x: Vec<i64>, y: Vec<i64>) -> i64 {
+    // y^2 == x^3 + a*x + b
+    let lhs = p384_fsqr(y)
+    let x2 = p384_fsqr(x)
+    let x3 = p384_fmul(x2, x)
+    let ax = p384_fmul(p384_a(), x)
+    let rhs = p384_fadd(p384_fadd(x3, ax), p384_b())
+    if bn_cmp(lhs, rhs) == 0 {
+        return 1
+    }
+    return 0
+}
+
+fn p384_on_curve(qx: bytes, qy: bytes) -> i64 {
+    return p384_on_curve_fe(p384_fe(qx), p384_fe(qy))
+}
+
+fn p384_dbl_small(x: Vec<i64>, k: i64) -> Vec<i64> {
+    // k is small (2..8): repeated addition keeps the limb code trivial
+    let mut r = bn_zero(15)
+    let mut i: i64 = 0
+    while i < k {
+        r = p384_fadd(r, x)
+        i = i + 1
+    }
+    return r
+}
+
+// Jacobian doubling for a = -3 (EFD dbl-2001-b).
+fn p384_jdouble(p: P384J) -> P384J {
+    if p.inf == 1 {
+        return p
+    }
+    if bn_is_zero(p.y) == 1 {
+        return p384_jinf()
+    }
+    let delta = p384_fsqr(p.z)
+    let gamma = p384_fsqr(p.y)
+    let beta = p384_fmul(p.x, gamma)
+    let alpha = p384_dbl_small(p384_fmul(p384_fsub(p.x, delta), p384_fadd(p.x, delta)), 3)
+    let x3 = p384_fsub(p384_fsqr(alpha), p384_dbl_small(beta, 8))
+    let z3 = p384_fsub(p384_fsub(p384_fsqr(p384_fadd(p.y, p.z)), gamma), delta)
+    let y3 = p384_fsub(p384_fmul(alpha, p384_fsub(p384_dbl_small(beta, 4), x3)),
+        p384_dbl_small(p384_fsqr(gamma), 8))
+    return p384_jpt(x3, y3, z3)
+}
+
+// General Jacobian addition (add-2007-bl).
+fn p384_jadd(p: P384J, q: P384J) -> P384J {
+    if p.inf == 1 {
+        return q
+    }
+    if q.inf == 1 {
+        return p
+    }
+    let z1z1 = p384_fsqr(p.z)
+    let z2z2 = p384_fsqr(q.z)
+    let u1 = p384_fmul(p.x, z2z2)
+    let u2 = p384_fmul(q.x, z1z1)
+    let s1 = p384_fmul(p.y, p384_fmul(q.z, z2z2))
+    let s2 = p384_fmul(q.y, p384_fmul(p.z, z1z1))
+    let h = p384_fsub(u2, u1)
+    let r0 = p384_fsub(s2, s1)
+    if bn_is_zero(h) == 1 {
+        if bn_is_zero(r0) == 1 {
+            return p384_jdouble(p)
+        }
+        return p384_jinf()
+    }
+    let r = p384_fadd(r0, r0)
+    let i = p384_fsqr(p384_fadd(h, h))
+    let j = p384_fmul(h, i)
+    let v = p384_fmul(u1, i)
+    let x3 = p384_fsub(p384_fsub(p384_fsqr(r), j), p384_fadd(v, v))
+    let s1j = p384_fmul(s1, j)
+    let y3 = p384_fsub(p384_fmul(r, p384_fsub(v, x3)), p384_fadd(s1j, s1j))
+    let z3 = p384_fmul(p384_fsub(p384_fsub(p384_fsqr(p384_fadd(p.z, q.z)), z1z1), z2z2), h)
+    return p384_jpt(x3, y3, z3)
+}
+
+// k * P  (left-to-right double-and-add, Jacobian)
+fn p384_mul(k: Vec<i64>, p: P384J) -> P384J {
+    let mut r = p384_jinf()
+    let bits = bn_bits(k)
+    let mut i = bits - 1
+    while i >= 0 {
+        r = p384_jdouble(r)
+        if bn_bit(k, i) == 1 {
+            r = p384_jadd(r, p)
+        }
+        i = i - 1
+    }
+    return r
+}
+
+// ---------- ECDSA signature DER ----------
+
+struct P384Sig {
+    ok: i64,
+    r: Vec<i64>,
+    s: Vec<i64>
+}
+
+fn p384_sig_bad() -> P384Sig {
+    return P384Sig { ok: 0, r: bn_zero(15), s: bn_zero(15) }
+}
+
+fn p384_parse_sig(sig_der: bytes) -> P384Sig {
+    let d = der_enter_seq(der_of(sig_der))
+    if d.ok == 0 {
+        return p384_sig_bad()
+    }
+    let ri = der_take(d, 2)
+    if ri.ok == 0 {
+        return p384_sig_bad()
+    }
+    let si = der_take(ri.rest, 2)
+    if si.ok == 0 {
+        return p384_sig_bad()
+    }
+    let rb = der_integer_bytes(ri.content)
+    let sb = der_integer_bytes(si.content)
+    let r = bn_from_bytes_be(rb, 15)
+    let s = bn_from_bytes_be(sb, 15)
+    return P384Sig { ok: 1, r: r, s: s }
+}
+
+// 1 <= v < n
+fn p384_in_range(v: Vec<i64>) -> i64 {
+    if bn_is_zero(v) == 1 {
+        return 0
+    }
+    if bn_cmp(v, p384_n()) >= 0 {
+        return 0
+    }
+    return 1
+}
+
+// ---------- ECDSA verify (SEC1 4.1.4) ----------
+
+fn ecdsa_p384_verify_rs(qx: bytes, qy: bytes, msg: bytes, r0: Vec<i64>, s0: Vec<i64>) -> i64 {
+    let x = p384_fe(qx)
+    let y = p384_fe(qy)
+    if p384_on_curve_fe(x, y) == 0 {
+        return 0
+    }
+    let r = p384_nmod(r0)
+    let s = p384_nmod(s0)
+    if p384_in_range(r) == 0 || p384_in_range(s) == 0 {
+        return 0
+    }
+    let e = p384_nmod(bn_from_bytes_be(sha384_b(msg), 15))
+    let w = p384_ninv(s)
+    let u1 = p384_nmod(bn_mul(e, w))
+    let u2 = p384_nmod(bn_mul(r, w))
+    // Shamir's trick: u1*G + u2*Q in one double-and-add chain
+    let gbase = p384_jbase()
+    let qbase = p384_aff(x, y)
+    let gq = p384_jadd(gbase, qbase)
+    let mut xpt = p384_jinf()
+    let mut bits = bn_bits(u1)
+    if bn_bits(u2) > bits {
+        bits = bn_bits(u2)
+    }
+    let mut i = bits - 1
+    while i >= 0 {
+        xpt = p384_jdouble(xpt)
+        let b1 = bn_bit(u1, i)
+        let b2 = bn_bit(u2, i)
+        if b1 == 1 && b2 == 1 {
+            xpt = p384_jadd(xpt, gq)
+        } else {
+            if b1 == 1 {
+                xpt = p384_jadd(xpt, gbase)
+            }
+            if b2 == 1 {
+                xpt = p384_jadd(xpt, qbase)
+            }
+        }
+        i = i - 1
+    }
+    if xpt.inf == 1 {
+        return 0
+    }
+    let zinv = p384_finv(xpt.z)
+    let xaff = p384_fmul(xpt.x, p384_fsqr(zinv))
+    let v = p384_nmod(xaff)
+    if bn_cmp(v, r) == 0 {
+        return 1
+    }
+    return 0
+}
+
+// qx, qy: 48-byte big-endian affine coordinates. sig_der: DER SEQUENCE {r,s}.
+fn ecdsa_p384_verify_sha384(qx: bytes, qy: bytes, msg: bytes, sig_der: bytes) -> i64 {
+    let sig = p384_parse_sig(sig_der)
+    if sig.ok == 0 {
+        return 0
+    }
+    return ecdsa_p384_verify_rs(qx, qy, msg, sig.r, sig.s)
+}

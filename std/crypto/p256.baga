@@ -61,7 +61,11 @@ fn p256_red(x: Vec<i64>) -> Vec<i64> {
 }
 
 fn p256_fadd(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
-    return p256_red(bn_add(a, b))
+    let s = bn_add(a, b)
+    if bn_cmp(s, p256_p()) >= 0 {
+        return bn_sub(s, p256_p())
+    }
+    return s
 }
 
 fn p256_fsub(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
@@ -185,19 +189,121 @@ fn p256_add(p: P256Pt, q: P256Pt) -> P256Pt {
     return p256_pt(x3, y3)
 }
 
-// k * P  (left-to-right double-and-add)
+// ---------- Jacobian coordinates (fast scalar mul / verify) ----------
+
+struct P256J {
+    x: Vec<i64>,
+    y: Vec<i64>,
+    z: Vec<i64>,
+    inf: i64
+}
+
+fn p256_jinf() -> P256J {
+    return P256J { x: bn_zero(10), y: bn_zero(10), z: bn_zero(10), inf: 1 }
+}
+
+fn p256_jpt(x: Vec<i64>, y: Vec<i64>, z: Vec<i64>) -> P256J {
+    return P256J { x: x, y: y, z: z, inf: 0 }
+}
+
+fn p256_jaff(x: Vec<i64>, y: Vec<i64>) -> P256J {
+    return p256_jpt(x, y, bn_one(10))
+}
+
+fn p256_jbase() -> P256J {
+    return p256_jaff(p256_gx(), p256_gy())
+}
+
+fn p256_dbl_small(x: Vec<i64>, k: i64) -> Vec<i64> {
+    let mut r = bn_zero(10)
+    let mut i: i64 = 0
+    while i < k {
+        r = p256_fadd(r, x)
+        i = i + 1
+    }
+    return r
+}
+
+// Jacobian doubling for a = -3 (EFD dbl-2001-b).
+fn p256_jdouble(p: P256J) -> P256J {
+    if p.inf == 1 {
+        return p
+    }
+    if bn_is_zero(p.y) == 1 {
+        return p256_jinf()
+    }
+    let delta = p256_fsqr(p.z)
+    let gamma = p256_fsqr(p.y)
+    let beta = p256_fmul(p.x, gamma)
+    let alpha = p256_dbl_small(p256_fmul(p256_fsub(p.x, delta), p256_fadd(p.x, delta)), 3)
+    let x3 = p256_fsub(p256_fsqr(alpha), p256_dbl_small(beta, 8))
+    let z3 = p256_fsub(p256_fsub(p256_fsqr(p256_fadd(p.y, p.z)), gamma), delta)
+    let y3 = p256_fsub(p256_fmul(alpha, p256_fsub(p256_dbl_small(beta, 4), x3)),
+        p256_dbl_small(p256_fsqr(gamma), 8))
+    return p256_jpt(x3, y3, z3)
+}
+
+// General Jacobian addition (add-2007-bl).
+fn p256_jadd(p: P256J, q: P256J) -> P256J {
+    if p.inf == 1 {
+        return q
+    }
+    if q.inf == 1 {
+        return p
+    }
+    let z1z1 = p256_fsqr(p.z)
+    let z2z2 = p256_fsqr(q.z)
+    let u1 = p256_fmul(p.x, z2z2)
+    let u2 = p256_fmul(q.x, z1z1)
+    let s1 = p256_fmul(p.y, p256_fmul(q.z, z2z2))
+    let s2 = p256_fmul(q.y, p256_fmul(p.z, z1z1))
+    let h = p256_fsub(u2, u1)
+    let r0 = p256_fsub(s2, s1)
+    if bn_is_zero(h) == 1 {
+        if bn_is_zero(r0) == 1 {
+            return p256_jdouble(p)
+        }
+        return p256_jinf()
+    }
+    let r = p256_fadd(r0, r0)
+    let i = p256_fsqr(p256_fadd(h, h))
+    let j = p256_fmul(h, i)
+    let v = p256_fmul(u1, i)
+    let x3 = p256_fsub(p256_fsub(p256_fsqr(r), j), p256_fadd(v, v))
+    let s1j = p256_fmul(s1, j)
+    let y3 = p256_fsub(p256_fmul(r, p256_fsub(v, x3)), p256_fadd(s1j, s1j))
+    let z3 = p256_fmul(p256_fsub(p256_fsub(p256_fsqr(p256_fadd(p.z, q.z)), z1z1), z2z2), h)
+    return p256_jpt(x3, y3, z3)
+}
+
+fn p256_jto_aff(p: P256J) -> P256Pt {
+    if p.inf == 1 {
+        return p256_inf()
+    }
+    let zinv = p256_finv(p.z)
+    let zinv2 = p256_fsqr(zinv)
+    let x = p256_fmul(p.x, zinv2)
+    let y = p256_fmul(p.y, p256_fmul(zinv2, zinv))
+    return p256_pt(x, y)
+}
+
+// k * P  (left-to-right double-and-add in Jacobian coordinates)
 fn p256_mul(k: Vec<i64>, p: P256Pt) -> P256Pt {
-    let mut r = p256_inf()
+    if p.inf == 1 {
+        return p
+    }
+    let base = p256_jaff(p.x, p.y)
+    let mut r = p256_jinf()
     let bits = bn_bits(k)
     let mut i = bits - 1
     while i >= 0 {
-        r = p256_double(r)
+        r = p256_jdouble(r)
         if bn_bit(k, i) == 1 {
-            r = p256_add(r, p)
+            r = p256_jadd(r, base)
         }
         i = i - 1
     }
-    return r
+    return p256_jto_aff(r)
 }
 
 // ---------- ECDSA signature DER ----------
@@ -262,13 +368,38 @@ fn ecdsa_p256_verify_rs(qx: bytes, qy: bytes, msg: bytes, r0: Vec<i64>, s0: Vec<
     let w = p256_ninv(s)
     let u1 = p256_nmod(bn_mul(e, w))
     let u2 = p256_nmod(bn_mul(r, w))
-    let p1 = p256_mul(u1, p256_base())
-    let p2 = p256_mul(u2, p256_pt(x, y))
-    let xpt = p256_add(p1, p2)
+    // Shamir's trick: u1*G + u2*Q in one double-and-add chain
+    let gbase = p256_jbase()
+    let qbase = p256_jaff(x, y)
+    let gq = p256_jadd(gbase, qbase)
+    let mut xpt = p256_jinf()
+    let mut bits = bn_bits(u1)
+    if bn_bits(u2) > bits {
+        bits = bn_bits(u2)
+    }
+    let mut i = bits - 1
+    while i >= 0 {
+        xpt = p256_jdouble(xpt)
+        let b1 = bn_bit(u1, i)
+        let b2 = bn_bit(u2, i)
+        if b1 == 1 && b2 == 1 {
+            xpt = p256_jadd(xpt, gq)
+        } else {
+            if b1 == 1 {
+                xpt = p256_jadd(xpt, gbase)
+            }
+            if b2 == 1 {
+                xpt = p256_jadd(xpt, qbase)
+            }
+        }
+        i = i - 1
+    }
     if xpt.inf == 1 {
         return 0
     }
-    let v = p256_nmod(xpt.x)
+    let zinv = p256_finv(xpt.z)
+    let xaff = p256_fmul(xpt.x, p256_fsqr(zinv))
+    let v = p256_nmod(xaff)
     if bn_cmp(v, r) == 0 {
         return 1
     }

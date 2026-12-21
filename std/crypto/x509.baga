@@ -4,8 +4,9 @@
 //   x509_verify_self_signed(cert) -> i64
 //   x509_trust_anchor(cert_der, anchor_der) -> i64
 //
-// Key types: RSA (rsaEncryption) and EC P-256 (id-ecPublicKey + prime256v1).
-// Cert signatures verified here: sha256WithRSAEncryption, ecdsa-with-SHA256.
+// Key types: RSA (rsaEncryption), EC P-256 (prime256v1) and P-384 (secp384r1).
+// Cert signatures verified here: sha256WithRSAEncryption, ecdsa-with-SHA256,
+// ecdsa-with-SHA384 (P-384 issuer).
 // Also parsed (not verified — enough for trust-anchor use): ecdsa
 // SHA-224/384/512, RSA SHA-384/512, RSA-PSS (sig_other flag).
 // Honest gaps: name constraints, policies, EKUs, revocation, time validity.
@@ -13,6 +14,7 @@
 import "der.baga"
 import "rsa.baga"
 import "p256.baga"
+import "p384.baga"
 
 struct X509Cert {
     ok: i64,
@@ -30,7 +32,8 @@ struct X509Cert {
     // certificate signature algorithm
     sig_rsa: i64,     // sha256WithRSAEncryption
     sig_ecdsa: i64,   // ecdsa-with-SHA256
-    sig_other: i64    // recognized but not verifiable here (sha384/512, RSA-PSS)
+    sig_ecdsa384: i64, // ecdsa-with-SHA384 (P-384 issuer)
+    sig_other: i64    // recognized but not verifiable here (sha224/512, RSA-PSS)
 }
 
 fn x509_bad(err: str) -> X509Cert {
@@ -40,7 +43,7 @@ fn x509_bad(err: str) -> X509Cert {
         sig: bytes_from_vec(vec_new()),
         is_rsa: 0, n: bytes_from_vec(vec_new()), e: bytes_from_vec(vec_new()),
         is_ec: 0, qx: bytes_from_vec(vec_new()), qy: bytes_from_vec(vec_new()),
-        sig_rsa: 0, sig_ecdsa: 0, sig_other: 0
+        sig_rsa: 0, sig_ecdsa: 0, sig_ecdsa384: 0, sig_other: 0
     }
 }
 
@@ -140,16 +143,26 @@ fn x509_parse_spki_content(content: bytes) -> X509Spki {
     }
 
     // id-ecPublicKey 2a8648ce3d0201 + namedCurve prime256v1 2a8648ce3d030107
+    // or secp384r1 2b81040022.
     let ec_oid = hex_decode("2a8648ce3d0201")
     let p256_oid = hex_decode("2a8648ce3d030107")
+    let p384_oid = hex_decode("2b81040022")
     if x509_oid_eq(oid, ec_oid) == 1 {
         let curve = x509_alg_param_oid(alg_t.content)
-        if x509_oid_eq(curve, p256_oid) == 0 {
-            return x509_spki_bad("x509: only prime256v1 supported")
+        let mut coord: i64 = 0
+        if x509_oid_eq(curve, p256_oid) == 1 {
+            coord = 32
         }
-        // uncompressed point: 0x04 || X(32) || Y(32)
-        if bytes_len(key) != 65 {
-            return x509_spki_bad("x509: EC point not uncompressed 65-byte")
+        if x509_oid_eq(curve, p384_oid) == 1 {
+            coord = 48
+        }
+        if coord == 0 {
+            return x509_spki_bad("x509: only prime256v1/secp384r1 supported")
+        }
+        // uncompressed point: 0x04 || X(coord) || Y(coord)
+        let plen = 1 + 2 * coord
+        if bytes_len(key) != plen {
+            return x509_spki_bad("x509: EC point not uncompressed")
         }
         if bytes_at(key, 0) != 4 {
             return x509_spki_bad("x509: EC point missing 0x04 prefix")
@@ -158,8 +171,8 @@ fn x509_parse_spki_content(content: bytes) -> X509Spki {
             ok: 1, err: "",
             is_rsa: 0, n: bytes_from_vec(vec_new()), e: bytes_from_vec(vec_new()),
             is_ec: 1,
-            qx: bytes_slice(key, 1, 33),
-            qy: bytes_slice(key, 33, 65)
+            qx: bytes_slice(key, 1, 1 + coord),
+            qy: bytes_slice(key, 1 + coord, plen)
         }
     }
 
@@ -191,6 +204,7 @@ fn x509_parse(der: bytes) -> X509Cert {
     let ecdsa_sha256 = hex_decode("2a8648ce3d040302")
     let mut sig_rsa: i64 = 0
     let mut sig_ecdsa: i64 = 0
+    let mut sig_ecdsa384: i64 = 0
     let mut sig_other: i64 = 0
     if x509_oid_eq(sig_oid, sha256_rsa) == 1 {
         sig_rsa = 1
@@ -205,7 +219,7 @@ fn x509_parse(der: bytes) -> X509Cert {
                 sig_other = 1
             }
             if x509_oid_eq(sig_oid, hex_decode("2a8648ce3d040303")) == 1 {
-                sig_other = 1
+                sig_ecdsa384 = 1
             }
             if x509_oid_eq(sig_oid, hex_decode("2a8648ce3d040304")) == 1 {
                 sig_other = 1
@@ -219,7 +233,7 @@ fn x509_parse(der: bytes) -> X509Cert {
             if x509_oid_eq(sig_oid, hex_decode("2a864886f70d01010a")) == 1 {
                 sig_other = 1
             }
-            if sig_other == 0 {
+            if sig_ecdsa384 == 0 && sig_other == 0 {
                 return x509_bad("x509: unsupported cert signature algorithm")
             }
         }
@@ -260,7 +274,7 @@ fn x509_parse(der: bytes) -> X509Cert {
         sig: sig,
         is_rsa: spki.is_rsa, n: spki.n, e: spki.e,
         is_ec: spki.is_ec, qx: spki.qx, qy: spki.qy,
-        sig_rsa: sig_rsa, sig_ecdsa: sig_ecdsa, sig_other: sig_other
+        sig_rsa: sig_rsa, sig_ecdsa: sig_ecdsa, sig_ecdsa384: sig_ecdsa384, sig_other: sig_other
     }
 }
 
@@ -272,7 +286,15 @@ fn x509_verify_self_signed(cert: X509Cert) -> i64 {
         return rsa_pkcs1_sha256_verify(cert.n, cert.e, cert.tbs, cert.sig)
     }
     if cert.sig_ecdsa == 1 && cert.is_ec == 1 {
-        return ecdsa_p256_verify_sha256(cert.qx, cert.qy, cert.tbs, cert.sig)
+        if bytes_len(cert.qx) == 32 {
+            return ecdsa_p256_verify_sha256(cert.qx, cert.qy, cert.tbs, cert.sig)
+        }
+        if bytes_len(cert.qx) == 48 {
+            return ecdsa_p384_verify_sha384(cert.qx, cert.qy, cert.tbs, cert.sig)
+        }
+    }
+    if cert.sig_ecdsa384 == 1 && cert.is_ec == 1 && bytes_len(cert.qx) == 48 {
+        return ecdsa_p384_verify_sha384(cert.qx, cert.qy, cert.tbs, cert.sig)
     }
     return 0
 }
@@ -286,7 +308,15 @@ fn x509_verify_with_issuer(cert: X509Cert, issuer: X509Cert) -> i64 {
         return rsa_pkcs1_sha256_verify(issuer.n, issuer.e, cert.tbs, cert.sig)
     }
     if cert.sig_ecdsa == 1 && issuer.is_ec == 1 {
-        return ecdsa_p256_verify_sha256(issuer.qx, issuer.qy, cert.tbs, cert.sig)
+        if bytes_len(issuer.qx) == 32 {
+            return ecdsa_p256_verify_sha256(issuer.qx, issuer.qy, cert.tbs, cert.sig)
+        }
+        if bytes_len(issuer.qx) == 48 {
+            return ecdsa_p384_verify_sha384(issuer.qx, issuer.qy, cert.tbs, cert.sig)
+        }
+    }
+    if cert.sig_ecdsa384 == 1 && issuer.is_ec == 1 && bytes_len(issuer.qx) == 48 {
+        return ecdsa_p384_verify_sha384(issuer.qx, issuer.qy, cert.tbs, cert.sig)
     }
     return 0
 }

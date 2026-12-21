@@ -79,11 +79,16 @@ struct HttpResponse {
     status: i64,
     reason: str,
     headers: Map<str, str>,   // names lowercased; last one wins on repeats
-    body: str
+    body: str,
+    err: str                  // transport/TLS failure detail when ok == 0
 }
 
 fn http_resp_bad() -> HttpResponse {
-    return HttpResponse { ok: 0, status: 0, reason: "", headers: map_new(), body: "" }
+    return HttpResponse { ok: 0, status: 0, reason: "", headers: map_new(), body: "", err: "" }
+}
+
+fn http_resp_bad_err(err: str) -> HttpResponse {
+    return HttpResponse { ok: 0, status: 0, reason: "", headers: map_new(), body: "", err: err }
 }
 
 // Case-insensitive header lookup (names are lowercased at parse time).
@@ -240,10 +245,10 @@ fn http_parse_response(buf: bytes) -> HttpResponse {
     let te = map_get(headers, "transfer-encoding")
     if str_find(te, "chunked") >= 0 {
         let decoded = http_decode_chunked(bytes_slice(buf, body_start, bytes_len(buf)))
-        return HttpResponse { ok: 1, status: status, reason: reason, headers: headers, body: decoded }
+        return HttpResponse { ok: 1, status: status, reason: reason, headers: headers, body: decoded, err: "" }
     }
     let body = str_of_bytes(bytes_slice(buf, body_start, bytes_len(buf)))
-    return HttpResponse { ok: 1, status: status, reason: reason, headers: headers, body: body }
+    return HttpResponse { ok: 1, status: status, reason: reason, headers: headers, body: body, err: "" }
 }
 
 // ---------- request wire bytes ----------
@@ -407,21 +412,26 @@ fn http_request_tls_anchor(host: str, port: i64, req: str, timeout_s: i64, ancho
     // Empty trust anchor → accept self-signed (mock openssl peer, local dev).
     let mut conn = tls_connect(host, port, timeout_s, anchor_der)?
     if conn.ok == 0 {
-        return http_resp_bad()
+        return http_resp_bad_err(conn.err)
     }
     // Send the request; any NewSessionTicket the server pushed before the
     // request is consumed interleaved with the response reads (type 22 skip).
     conn = tls_conn_write(conn, bytes_of_str(req))?
     if conn.ok == 0 {
+        let msg = conn.err
         tls_conn_close(conn)?
-        return http_resp_bad()
+        return http_resp_bad_err(msg)
     }
     let mut acc = bytes_from_vec(vec_new())
     let mut reading: i64 = 1
     let mut idle: i64 = 0
+    let mut last_err = ""
     while reading == 1 {
         let r = tls_conn_read(conn)?
         conn = r.conn
+        if conn.ok == 0 && conn.err != "" {
+            last_err = conn.err
+        }
         if r.typ == 23 {
             acc = bytes_concat(acc, r.data)
             idle = 0
@@ -454,9 +464,16 @@ fn http_request_tls_anchor(host: str, port: i64, req: str, timeout_s: i64, ancho
     }
     tls_conn_close(conn)?
     if bytes_len(acc) == 0 {
-        return http_resp_bad()
+        if last_err != "" {
+            return http_resp_bad_err(last_err)
+        }
+        return http_resp_bad_err("connection closed before response")
     }
-    return http_parse_response(acc)
+    let parsed = http_parse_response(acc)
+    if parsed.ok == 0 {
+        return http_resp_bad_err("invalid HTTP response")
+    }
+    return parsed
 }
 
 // Convenience: GET / POST with text body and no extra headers.
